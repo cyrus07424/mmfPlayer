@@ -320,37 +320,23 @@ export class SmafFile {
       if (body + sz > n) sz = n - body;
       const w = createWaveData();
       w.number = d[c + 3]; // 4th id byte = wave number
-      if (sz >= 2) {
-        // wave-type: [formatByte][more]. we keep the raw bytes and a
-        // best-effort decode of the sampling-rate class.
+      if (sz >= 3) {
+        // wave header (3 bytes, same layout for Mwa and Awa):
+        //   [0] format byte; bit 0x80 = stereo
+        //   [1..2] sampling rate, big-endian uint16 in Hz
+        // codec bytes start at body offset 3. (an earlier version of this
+        // parser guessed the rate from a nibble class table and started
+        // the data at offset 2, which both misread 16 kHz waves as 8 kHz
+        // and fed the rate's low byte to the ADPCM decoder as a first
+        // code nibble pair.)
         w.formatByte = d[p + body];
-        const fmt2 = d[p + body + 1];
-        // low nibble of fmt2 tends to encode the rate class; adpcm = 4-bit.
         w.adpcm = true; // MA phone audio is overwhelmingly yamaha adpcm
         w.bitsPerSample = 4;
-        w.channels = 1;
-        // sampling-rate class table (spec): 0=4k,1=8k,2=11.025k,3=22.05k...
-        switch (fmt2 & 0x0f) {
-          case 0:
-            w.samplingRate = 4000;
-            break;
-          case 1:
-            w.samplingRate = 8000;
-            break;
-          case 2:
-            w.samplingRate = 11025;
-            break;
-          case 3:
-            w.samplingRate = 22050;
-            break;
-          case 4:
-            w.samplingRate = 44100;
-            break;
-          default:
-            w.samplingRate = 8000;
-            break;
-        }
-        const dataOff = body + 2;
+        w.channels = (w.formatByte & 0x80) !== 0 ? 2 : 1;
+        let rate = (d[p + body + 1] << 8) | d[p + body + 2];
+        if (rate < 4000 || rate > 48000) rate = 16000; // sane-range fallback
+        w.samplingRate = rate;
+        const dataOff = body + 3;
         if (dataOff < body + sz)
           w.data = d.slice(p + dataOff, p + body + sz);
       }
