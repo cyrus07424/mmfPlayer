@@ -1,10 +1,10 @@
 'use client';
 
 import { useRef, useEffect, useMemo } from 'react';
-import { MMFNote } from '@/lib/mmf-parser';
+import type { SmafNote } from '@/lib/smaf';
 
 interface PianoRollProps {
-  notes: MMFNote[];
+  notes: SmafNote[];
   duration: number;
   progress: number;
 }
@@ -22,7 +22,7 @@ const NOTE_MARGIN_Y = 1.5;
 const NOTE_INNER_HEIGHT = NOTE_HEIGHT - 3;
 const MIN_NOTE_WIDTH = 2;
 
-function computeNoteRange(notes: MMFNote[]): { noteMin: number; noteMax: number } {
+function computeNoteRange(notes: SmafNote[]): { noteMin: number; noteMax: number } {
   if (notes.length === 0) return { noteMin: 48, noteMax: 72 };
   const min = Math.min(...notes.map((n) => n.note));
   const max = Math.max(...notes.map((n) => n.note));

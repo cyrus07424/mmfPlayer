@@ -1,69 +1,180 @@
 'use client';
 
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { parseMMF, MMFData } from '@/lib/mmf-parser';
-import { MMFPlayer, PlayerState } from '@/lib/mmf-player';
+import { SmafFile, MaPlayer } from '@/lib/smaf';
+import type { SmafNote } from '@/lib/smaf';
 import PianoRoll from '@/components/piano-roll';
 
+type PlayerState = 'idle' | 'playing' | 'paused' | 'stopped';
+
+interface SongInfo {
+  title: string;
+  artist: string;
+  writer: string;
+  copyright: string;
+  duration: number; // milliseconds (actually rendered length)
+  notes: SmafNote[];
+}
+
+const RENDER_SAMPLE_RATE = 44100;
+const RENDER_CHUNK_FRAMES = 4096;
+
 export default function MMFPlayerUI() {
-  const [mmfData, setMMFData] = useState<MMFData | null>(null);
+  const [song, setSong] = useState<SongInfo | null>(null);
   const [fileName, setFileName] = useState<string>('');
   const [fileSize, setFileSize] = useState<number>(0);
   const [error, setError] = useState<string>('');
   const [isDragging, setIsDragging] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
   const [playerState, setPlayerState] = useState<PlayerState>('idle');
   const [progress, setProgress] = useState(0);
-  
+
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const playerRef = useRef<MMFPlayer | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const pcmRef = useRef<Float32Array | null>(null); // interleaved stereo, RENDER_SAMPLE_RATE
+  const pcmFramesRef = useRef(0);
+  const bufferRef = useRef<AudioBuffer | null>(null);
+  const sourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const startedAtRef = useRef(0); // audioCtx.currentTime when the current source started
+  const offsetRef = useRef(0); // playback offset in seconds (pause position)
 
-  // Initialize player
-  useEffect(() => {
-    playerRef.current = new MMFPlayer({
-      onProgress: (p) => setProgress(p),
-      onStateChange: (state) => setPlayerState(state),
-      onEnd: () => setProgress(1),
-    });
+  const durationSec = song ? song.duration / 1000 : 0;
 
-    return () => {
-      playerRef.current?.dispose();
-      playerRef.current = null;
-    };
+  // Detach and stop the current source node, if any. Its onended is
+  // neutralised first so a manual pause/stop is not mistaken for the
+  // song ending on its own.
+  const teardownSource = useCallback(() => {
+    const src = sourceRef.current;
+    if (src) {
+      sourceRef.current = null;
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // already stopped
+      }
+      src.disconnect();
+    }
   }, []);
 
-  const handleFile = useCallback(async (file: File) => {
-    setError('');
-    setProgress(0);
-    
-    // Validate file extension
-    if (!file.name.toLowerCase().endsWith('.mmf') && !file.name.toLowerCase().endsWith('.smaf')) {
-      setError('ファイルの拡張子は.mmfまたは.smafである必要があります');
-      return;
-    }
+  const stopPlayback = useCallback(() => {
+    teardownSource();
+    offsetRef.current = 0;
+  }, [teardownSource]);
 
-    try {
-      // Read file
-      const arrayBuffer = await file.arrayBuffer();
-      setFileName(file.name);
-      setFileSize(file.size);
-
-      // Parse MMF data
-      const data = parseMMF(arrayBuffer);
-      setMMFData(data);
-
-      // Load into player
-      await playerRef.current?.load(data);
-
-      // Stop any existing playback
-      if (playerState === 'playing') {
-        playerRef.current?.stop();
+  // Clean up the AudioContext on unmount
+  useEffect(() => {
+    return () => {
+      stopPlayback();
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
       }
-    } catch (err) {
-      console.error('Error parsing MMF file:', err);
-      setError(err instanceof Error ? err.message : 'ファイルの解析に失敗しました');
-      setMMFData(null);
-    }
-  }, [playerState]);
+    };
+  }, [stopPlayback]);
+
+  // Progress tracking while playing: position = paused offset + elapsed
+  useEffect(() => {
+    if (playerState !== 'playing') return;
+    let raf = 0;
+    const tick = () => {
+      const ctx = audioCtxRef.current;
+      if (ctx && durationSec > 0) {
+        const pos = offsetRef.current + (ctx.currentTime - startedAtRef.current);
+        setProgress(Math.min(pos / durationSec, 1));
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playerState, durationSec]);
+
+  const handleFile = useCallback(
+    async (file: File) => {
+      setError('');
+      setProgress(0);
+      stopPlayback();
+      setPlayerState('idle');
+      setSong(null);
+      pcmRef.current = null;
+      pcmFramesRef.current = 0;
+      bufferRef.current = null;
+
+      // Validate file extension
+      if (!file.name.toLowerCase().endsWith('.mmf') && !file.name.toLowerCase().endsWith('.smaf')) {
+        setError('ファイルの拡張子は.mmfまたは.smafである必要があります');
+        return;
+      }
+
+      setIsProcessing(true);
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        setFileName(file.name);
+        setFileSize(file.size);
+
+        // Parse the SMAF container (metadata + tracks)
+        const smaf = new SmafFile();
+        if (!smaf.parse(new Uint8Array(arrayBuffer))) {
+          setError('有効なSMAFファイルではありません（MMMDヘッダーが見つかりませんでした）');
+          return;
+        }
+
+        // Build the playback engine; false means there is no score to play
+        const player = new MaPlayer();
+        if (!player.init(smaf, RENDER_SAMPLE_RATE)) {
+          setError(
+            '再生できる曲データが含まれていません。このファイルは実際のSMAF形式ではないか、対応していない形式の可能性があります',
+          );
+          return;
+        }
+
+        // Render the whole song offline into an interleaved stereo buffer.
+        // The engine can keep producing frames past totalSamples() while
+        // voices ring out, so collect chunks dynamically and cap the tail
+        // at 2 s past the nominal song end instead of pre-sizing a buffer.
+        const maxFrames = player.totalSamples() + RENDER_SAMPLE_RATE * 2;
+        const chunk = new Float32Array(RENDER_CHUNK_FRAMES * 2);
+        const parts: Float32Array[] = [];
+        let frames = 0;
+        while (frames < maxFrames) {
+          const want = Math.min(RENDER_CHUNK_FRAMES, maxFrames - frames);
+          const got = player.render(chunk, want);
+          if (got <= 0) break;
+          parts.push(chunk.slice(0, got * 2));
+          frames += got;
+          if (got < want) break;
+        }
+        if (frames === 0) {
+          setError('再生できる曲データが含まれていません');
+          return;
+        }
+        const pcm = new Float32Array(frames * 2);
+        let writeAt = 0;
+        for (const part of parts) {
+          pcm.set(part, writeAt);
+          writeAt += part.length;
+        }
+        pcmRef.current = pcm;
+        pcmFramesRef.current = frames;
+
+        setSong({
+          title: smaf.title,
+          artist: smaf.artist,
+          writer: smaf.writer,
+          copyright: smaf.copyright,
+          duration: (frames / RENDER_SAMPLE_RATE) * 1000,
+          notes: player.getNotes(),
+        });
+      } catch (err) {
+        console.error('Error loading MMF file:', err);
+        setError(err instanceof Error ? err.message : 'ファイルの解析に失敗しました');
+        setSong(null);
+      } finally {
+        setIsProcessing(false);
+      }
+    },
+    [stopPlayback],
+  );
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -92,22 +203,80 @@ export default function MMFPlayerUI() {
     }
   };
 
+  const ensureAudioBuffer = (ctx: AudioContext): AudioBuffer | null => {
+    if (bufferRef.current) return bufferRef.current;
+    const pcm = pcmRef.current;
+    const frames = pcmFramesRef.current;
+    if (!pcm || frames === 0) return null;
+    const buffer = ctx.createBuffer(2, frames, RENDER_SAMPLE_RATE);
+    const left = buffer.getChannelData(0);
+    const right = buffer.getChannelData(1);
+    for (let i = 0; i < frames; i++) {
+      left[i] = pcm[i * 2];
+      right[i] = pcm[i * 2 + 1];
+    }
+    bufferRef.current = buffer;
+    return buffer;
+  };
+
+  const startPlayback = async (fromSec: number) => {
+    if (!audioCtxRef.current) {
+      audioCtxRef.current = new AudioContext();
+    }
+    const ctx = audioCtxRef.current;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const buffer = ensureAudioBuffer(ctx);
+    if (!buffer) return;
+
+    teardownSource();
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    src.onended = () => {
+      // Fires only on natural end: pause/stop detach the handler and
+      // clear sourceRef before stopping the node.
+      if (sourceRef.current !== src) return;
+      sourceRef.current = null;
+      offsetRef.current = 0;
+      setProgress(1);
+      setPlayerState('stopped');
+    };
+    sourceRef.current = src;
+    startedAtRef.current = ctx.currentTime;
+    offsetRef.current = fromSec;
+    src.start(0, fromSec);
+    setPlayerState('playing');
+  };
+
   const handlePlayPause = async () => {
-    if (!playerRef.current || !mmfData) return;
+    if (!song || isProcessing) return;
 
     if (playerState === 'playing') {
-      playerRef.current.pause();
+      // Pause: remember where we are, then stop the source
+      const ctx = audioCtxRef.current;
+      if (ctx) {
+        offsetRef.current = Math.min(
+          offsetRef.current + (ctx.currentTime - startedAtRef.current),
+          durationSec,
+        );
+        setProgress(durationSec > 0 ? offsetRef.current / durationSec : 0);
+      }
+      teardownSource();
+      setPlayerState('paused');
     } else if (playerState === 'paused') {
-      await playerRef.current.play();
+      const from = offsetRef.current >= durationSec ? 0 : offsetRef.current;
+      await startPlayback(from);
     } else {
-      await playerRef.current.play();
+      await startPlayback(0);
     }
   };
 
   const handleStop = () => {
-    if (!playerRef.current) return;
-    playerRef.current.stop();
+    stopPlayback();
     setProgress(0);
+    setPlayerState('stopped');
   };
 
   const formatTime = (ms: number): string => {
@@ -143,7 +312,7 @@ export default function MMFPlayerUI() {
           onChange={handleFileSelect}
           className="hidden"
         />
-        
+
         <div className="space-y-4">
           <div className="text-6xl">🎵</div>
           <div>
@@ -154,13 +323,17 @@ export default function MMFPlayerUI() {
               対応形式: .mmf, .smaf
             </p>
           </div>
-          
+
           <button
             onClick={() => fileInputRef.current?.click()}
             className="px-6 py-3 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 transition-colors shadow-md hover:shadow-lg"
           >
             ファイルを選択
           </button>
+
+          {isProcessing && (
+            <p className="text-sm text-gray-500">解析・レンダリング中…</p>
+          )}
         </div>
       </div>
 
@@ -173,7 +346,7 @@ export default function MMFPlayerUI() {
       )}
 
       {/* File info and player controls */}
-      {mmfData && (
+      {song && (
         <div className="mt-6 bg-white rounded-lg shadow-lg overflow-hidden">
           {/* File information */}
           <div className="p-6 bg-gradient-to-r from-purple-500 to-pink-500 text-white">
@@ -187,35 +360,37 @@ export default function MMFPlayerUI() {
                 <span className="font-medium">サイズ:</span>
                 <span>{formatFileSize(fileSize)}</span>
               </div>
-              {mmfData.metadata.title && (
+              {song.title && (
                 <div className="flex items-center space-x-2">
                   <span className="font-medium">曲名:</span>
-                  <span>{mmfData.metadata.title}</span>
+                  <span>{song.title}</span>
                 </div>
               )}
-              {mmfData.metadata.composer && (
+              {song.writer && (
                 <div className="flex items-center space-x-2">
                   <span className="font-medium">作曲者:</span>
-                  <span>{mmfData.metadata.composer}</span>
+                  <span>{song.writer}</span>
                 </div>
               )}
-              {mmfData.metadata.arranger && (
+              {song.artist && (
                 <div className="flex items-center space-x-2">
-                  <span className="font-medium">編曲者:</span>
-                  <span>{mmfData.metadata.arranger}</span>
+                  <span className="font-medium">アーティスト:</span>
+                  <span>{song.artist}</span>
+                </div>
+              )}
+              {song.copyright && (
+                <div className="flex items-center space-x-2">
+                  <span className="font-medium">著作権:</span>
+                  <span>{song.copyright}</span>
                 </div>
               )}
               <div className="flex items-center space-x-2">
                 <span className="font-medium">長さ:</span>
-                <span>{formatTime(mmfData.duration)}</span>
-              </div>
-              <div className="flex items-center space-x-2">
-                <span className="font-medium">テンポ:</span>
-                <span>{mmfData.tempo} BPM</span>
+                <span>{formatTime(song.duration)}</span>
               </div>
               <div className="flex items-center space-x-2">
                 <span className="font-medium">音符数:</span>
-                <span>{mmfData.notes.length}</span>
+                <span>{song.notes.length}</span>
               </div>
             </div>
           </div>
@@ -225,8 +400,8 @@ export default function MMFPlayerUI() {
             {/* Progress bar */}
             <div className="mb-6">
               <div className="flex justify-between text-sm text-gray-600 mb-2">
-                <span>{formatTime(progress * mmfData.duration)}</span>
-                <span>{formatTime(mmfData.duration)}</span>
+                <span>{formatTime(progress * song.duration)}</span>
+                <span>{formatTime(song.duration)}</span>
               </div>
               <div className="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
                 <div
@@ -240,6 +415,7 @@ export default function MMFPlayerUI() {
             <div className="flex justify-center space-x-4">
               <button
                 onClick={handlePlayPause}
+                disabled={isProcessing}
                 className={`px-8 py-3 rounded-lg font-medium transition-all shadow-md hover:shadow-lg ${
                   playerState === 'playing'
                     ? 'bg-yellow-500 hover:bg-yellow-600 text-white'
@@ -248,7 +424,7 @@ export default function MMFPlayerUI() {
               >
                 {playerState === 'playing' ? '⏸ 一時停止' : '▶ 再生'}
               </button>
-              
+
               <button
                 onClick={handleStop}
                 disabled={playerState === 'idle'}
@@ -282,8 +458,8 @@ export default function MMFPlayerUI() {
           {/* Piano roll visualization */}
           <div className="px-6 pb-6">
             <PianoRoll
-              notes={mmfData.notes}
-              duration={mmfData.duration}
+              notes={song.notes}
+              duration={song.duration}
               progress={progress}
             />
           </div>

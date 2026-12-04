@@ -6,7 +6,8 @@
     "dev": "next dev --turbopack",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "smaf:render": "tsc -p tsconfig.smaf.json && node .smaf-build/scripts/render-wav.js"
   },
   "dependencies": {
     "react": "^19.3.1",

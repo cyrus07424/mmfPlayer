@@ -1,0 +1,1 @@
+{"compilerOptions":{"esModuleInterop":true,"forceConsistentCasingInFileNames":true,"lib":["ES2022"],"module":"nodenext","moduleResolution":"nodenext","outDir":".smaf-build","rootDir":".","skipLibCheck":true,"strict":true,"target":"ES2022","types":["node"]},"include":["lib/smaf/**/*.ts","scripts/render-wav.ts"]}
